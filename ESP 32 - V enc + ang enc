@@ -1,0 +1,198 @@
+#include <driver/pcnt.h>
+#include <soc/pcnt_struct.h>
+
+// =============== ПОДКЛЮЧЕНИЕ ЭНКОДЕРОВ ===============
+#define ENC1_A  19
+#define ENC1_B  16
+#define ENC1_Z  5
+
+#define ENC2_A  14
+#define ENC2_B  27
+#define ENC2_Z  26
+
+#define PCNT_UNIT_ENC1    PCNT_UNIT_0
+#define PCNT_UNIT_ENC2    PCNT_UNIT_1
+
+// =============== ПАРАМЕТРЫ ЭНКОДЕРОВ ===============
+#define ENCODER_PPR        3000   // импульсов на оборот
+#define ENCODER_MULTIPLIER 2      // 2 для HALF_QUAD, 4 для FULL_QUAD
+#define TICKS_PER_REV      (ENCODER_PPR * ENCODER_MULTIPLIER)
+
+// =============== УПРАВЛЕНИЕ ESCON ===============
+#define ESCON_CONTROL_PIN  18
+#define ESCON_STATUS_PIN   19
+
+// =============== UART ===============
+#define UART_TX_PIN  1
+#define UART_RX_PIN  3
+#define UART_BAUD    115200
+
+volatile bool enc1_zero_detected = false;
+volatile bool enc2_zero_detected = false;
+
+// Структура данных для отправки (теперь углы в 0.01° и скорость в °/с)
+struct EncoderData {
+  int16_t angle1;      // угол энкодера 1, целое, 1/100 градуса
+  int16_t vel1;        // скорость энкодера 1, °/с
+  int16_t angle2;      // угол энкодера 2, 1/100 градуса
+  int16_t vel2;        // скорость энкодера 2, °/с
+  uint8_t status;
+  uint8_t checksum;
+} data;
+
+unsigned long lastTime = 0;
+int16_t lastPos1 = 0;
+int16_t lastPos2 = 0;
+
+// Функция преобразования отсчетов в угол (1/100 градуса)
+int16_t ticksToAngle(int16_t ticks) {
+  // angle = (ticks * 36000) / TICKS_PER_REV
+  // используем long для промежуточного вычисления
+  return (int16_t)(((long)ticks * 36000) / TICKS_PER_REV);
+}
+
+// Функция преобразования скорости (отсчетов/сек) в °/с
+int16_t ticksPerSecToDegPerSec(int16_t ticksPerSec) {
+  return (int16_t)(((long)ticksPerSec * 3600) / TICKS_PER_REV);
+}
+
+void configurePCNT(pcnt_unit_t unit, int pinA, int pinB) {
+  pcnt_config_t pcnt_config;
+  pcnt_config.pulse_gpio_num = pinA;
+  pcnt_config.ctrl_gpio_num = pinB;
+  pcnt_config.unit = unit;
+  pcnt_config.channel = PCNT_CHANNEL_0;
+  pcnt_config.pos_mode = PCNT_COUNT_INC;
+  pcnt_config.neg_mode = PCNT_COUNT_DEC;
+  pcnt_config.lctrl_mode = PCNT_MODE_REVERSE;
+  pcnt_config.hctrl_mode = PCNT_MODE_KEEP;
+  pcnt_config.counter_h_lim = 32767;
+  pcnt_config.counter_l_lim = -32768;
+  
+  pcnt_unit_config(&pcnt_config);
+  pcnt_set_filter_value(unit, 100);
+  pcnt_filter_enable(unit);
+  pcnt_counter_pause(unit);
+  pcnt_counter_clear(unit);
+  pcnt_counter_resume(unit);
+}
+
+void IRAM_ATTR onEnc1ZeroPulse() { enc1_zero_detected = true; }
+void IRAM_ATTR onEnc2ZeroPulse() { enc2_zero_detected = true; }
+
+uint8_t calculateChecksum(uint8_t *data, int len) {
+  uint8_t sum = 0;
+  for (int i = 0; i < len; i++) sum ^= data[i];
+  return sum;
+}
+
+void sendDataToRPi() {
+  uint8_t packet[12];
+  packet[0] = 0xAA;
+  packet[1] = 0x01;
+  
+  // Передаем углы в 1/100 градуса (int16)
+  packet[2] = highByte(data.angle1);
+  packet[3] = lowByte(data.angle1);
+  packet[4] = highByte(data.vel1);
+  packet[5] = lowByte(data.vel1);
+  packet[6] = highByte(data.angle2);
+  packet[7] = lowByte(data.angle2);
+  packet[8] = highByte(data.vel2);
+  packet[9] = lowByte(data.vel2);
+  packet[10] = data.status;
+  packet[11] = calculateChecksum(packet, 11);
+  Serial2.write(packet, 12);
+}
+
+bool receiveCommandFromRPi() {
+  if (Serial2.available() < 6) return false;
+  uint8_t buffer[6];
+  Serial2.readBytes(buffer, 6);
+  if (buffer[0] != 0xBB || buffer[1] != 0x02) return false;
+  if (calculateChecksum(buffer, 5) != buffer[5]) return false;
+  int16_t setpoint = (buffer[2] << 8) | buffer[3];
+  int pwmValue = map(setpoint, -1000, 1000, 0, 255);
+  pwmValue = constrain(pwmValue, 0, 255);
+  analogWrite(ESCON_CONTROL_PIN, pwmValue);
+  return true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(UART_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+  Serial.println("Furuta controller with angle conversion");
+
+  // Настройка ШИМ для ESCON
+  analogWriteResolution(ESCON_CONTROL_PIN, 8);
+  analogWriteFrequency(ESCON_CONTROL_PIN, 5000);
+  pinMode(ESCON_CONTROL_PIN, OUTPUT);
+  analogWrite(ESCON_CONTROL_PIN, 0);
+
+  configurePCNT(PCNT_UNIT_ENC1, ENC1_A, ENC1_B);
+  configurePCNT(PCNT_UNIT_ENC2, ENC2_A, ENC2_B);
+
+  pinMode(ENC1_Z, INPUT_PULLDOWN);
+  pinMode(ENC2_Z, INPUT_PULLDOWN);
+  attachInterrupt(digitalPinToInterrupt(ENC1_Z), onEnc1ZeroPulse, RISING);
+  attachInterrupt(digitalPinToInterrupt(ENC2_Z), onEnc2ZeroPulse, RISING);
+
+  pinMode(ESCON_STATUS_PIN, INPUT_PULLUP);
+
+  Serial.println("Ready");
+  lastTime = micros();
+}
+
+void loop() {
+  int16_t currentPos1, currentPos2;
+  pcnt_get_counter_value(PCNT_UNIT_ENC1, &currentPos1);
+  pcnt_get_counter_value(PCNT_UNIT_ENC2, &currentPos2);
+
+  // Обработка нулевых меток
+  if (enc1_zero_detected) {
+    pcnt_counter_clear(PCNT_UNIT_ENC1);
+    data.status |= 0x01;
+    enc1_zero_detected = false;
+  } else data.status &= ~0x01;
+
+  if (enc2_zero_detected) {
+    pcnt_counter_clear(PCNT_UNIT_ENC2);
+    data.status |= 0x02;
+    enc2_zero_detected = false;
+  } else data.status &= ~0x02;
+
+  if (digitalRead(ESCON_STATUS_PIN) == LOW)
+    data.status |= 0x80;
+  else
+    data.status &= ~0x80;
+
+  unsigned long currentTime = micros();
+  if (currentTime - lastTime >= 20000) { // 20 мс = 50 Гц
+    float dt = (currentTime - lastTime) / 1000000.0;
+    
+    // Скорость в отсчетах/сек
+    int16_t velTicks1 = (int16_t)((currentPos1 - lastPos1) / dt);
+    int16_t velTicks2 = (int16_t)((currentPos2 - lastPos2) / dt);
+    
+    // Преобразование в углы
+    data.angle1 = ticksToAngle(currentPos1);
+    data.angle2 = ticksToAngle(currentPos2);
+    data.vel1   = ticksPerSecToDegPerSec(velTicks1);
+    data.vel2   = ticksPerSecToDegPerSec(velTicks2);
+
+    sendDataToRPi();
+
+    // Отладка
+    Serial.print("A1:"); Serial.print(data.angle1 / 100.0, 2);
+    Serial.print("° V1:"); Serial.print(data.vel1);
+    Serial.print("°/s | A2:"); Serial.print(data.angle2 / 100.0, 2);
+    Serial.print("° V2:"); Serial.println(data.vel2);
+
+    lastTime = currentTime;
+    lastPos1 = currentPos1;
+    lastPos2 = currentPos2;
+  }
+
+  receiveCommandFromRPi();
+  delay(1);
+}
