@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""
+Управление двигателем через ESCON 50/5 в режиме PWM Set Value.
+Частота ШИМ = 1 кГц, скважность 10% (мин) – 90% (макс).
+"""
+
+import pigpio
+import time
+import sys
+
+# Параметры подключения
+PIN_PWM = 18        # GPIO 18 → Digital Input 1 (PWM Set Value)
+PIN_ENABLE = 23     # GPIO 23 → Digital Input 2 (Enable)
+
+# Параметры ШИМ
+PWM_FREQ = 1000     # 1 кГц
+PWM_RANGE = 1000    # диапазон 0-1000 (0% = 0, 1000 = 100%)
+
+# Диапазон скважности, допустимый ESCON (обычно 10-90%)
+DUTY_MIN = 500    # 10% от PWM_RANGE
+DUTY_MAX = 900    # 90% от PWM_RANGE
+DUTY_NEUTRAL = 500  # 50% (условная нейтраль, если нужно)
+
+# Время стабилизации
+DELAY_STABILIZE = 1.5
+
+class MotorController:
+    def __init__(self):
+        self.pi = pigpio.pi()
+        if not self.pi.connected:
+            print("Ошибка: не удалось подключиться к pigpio. Запустите: sudo pigpiod")
+            sys.exit(1)
+        
+        # Настройка пинов
+        self.pi.set_mode(PIN_PWM, pigpio.OUTPUT)
+        self.pi.set_mode(PIN_ENABLE, pigpio.OUTPUT)
+        
+        # Настройка ШИМ
+        self.pi.set_PWM_frequency(PIN_PWM, PWM_FREQ)
+        self.pi.set_PWM_range(PIN_PWM, PWM_RANGE)
+        
+        # Изначально ШИМ выключен, Enable выключен
+        self.pi.set_PWM_dutycycle(PIN_PWM, 0)
+        self.pi.write(PIN_ENABLE, 0)
+
+    def start(self):
+        """Запуск ШИМ на нейтральной скважности (50%) и включение Enable."""
+        print("2. Включение Enable...")
+        self.pi.write(PIN_ENABLE,0)
+        time.sleep(1)
+        print("1. Запуск ШИМ на нейтральной скважности (50%)...")
+        self.pi.set_PWM_dutycycle(PIN_PWM, DUTY_NEUTRAL)
+        time.sleep(DELAY_STABILIZE)
+        time.sleep(1)
+        print("2. Включение Enable...")
+        self.pi.write(PIN_ENABLE, 1)
+        time.sleep(1)
+
+    def set_speed(self, duty_cycle):
+        """
+        Установка скорости через скважность ШИМ.
+        duty_cycle: 0..1000 (где 1000 = 100%)
+        ESCON ожидает 10-90% (100-900).
+        """
+        # Ограничиваем допустимым диапазоном ESCON
+        if duty_cycle < DUTY_MIN:
+            duty_cycle = DUTY_MIN
+        if duty_cycle > DUTY_MAX:
+            duty_cycle = DUTY_MAX
+        self.pi.set_PWM_dutycycle(PIN_PWM, duty_cycle)
+
+    def set_speed_percent(self, percent):
+        """
+        Установка скорости в процентах от максимальной.
+        percent: 0..100
+        """
+        duty = DUTY_MIN + (percent / 100.0) * (DUTY_MAX - DUTY_MIN)
+        self.set_speed(int(duty))
+
+    def stop(self):
+        """Остановка: скважность на минимум (10%) + отключение Enable."""
+        print("Остановка двигателя...")
+        self.set_speed(DUTY_MIN)   # минимальная скорость (стоп)
+        time.sleep(0.1)
+        self.pi.write(PIN_ENABLE, 0)
+        time.sleep(0.1)
+        self.pi.set_PWM_dutycycle(PIN_PWM, 0)  # полное отключение ШИМ
+
+    def close(self):
+        self.pi.stop()
+
+if __name__ == "__main__":
+    motor = MotorController()
+    try:
+        motor.start()
+        print("Плавный разгон 0% -> 100%...")
+        for percent in range(0, 25, 1):
+            motor.set_speed_percent(percent)
+            time.sleep(2)
+            
+
+        print("Работа на 100% скорости 10 секунд")
+        time.sleep(10)
+        
+        print("Плавное торможение 100% -> 0%...")
+        for percent in range(100, -1, -5):
+                motor.set_speed_percent(percent)
+                time.sleep(0.1)
+        
+        motor.stop()
+    except KeyboardInterrupt:
+        motor.stop()
+    finally:
+        motor.close()
+        print("Скрипт завершён.")
